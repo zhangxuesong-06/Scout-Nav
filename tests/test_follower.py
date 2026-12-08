@@ -134,6 +134,47 @@ def test_auto_target_waits_for_three_good_frames_and_stops_on_first_bad_depth():
     assert node.target_id is None and diagnostics[-1]['control_state'] == 'no_selection'
 
 
+def test_cancelled_auto_target_stays_visible_but_another_track_can_be_selected():
+    node, _, commands = fake_node()
+    node.auto_confirm = node.auto_release = 3
+    node.target_id = node.auto_candidate = None
+    node.auto_hits = node.auto_misses = node.auto_stamp = 0
+    node.timeout = .6
+    a = dict(cx=20, cy=20, cls=0, confidence=.95)
+    b = dict(cx=180, cy=20, cls=0, confidence=.80)
+    stamp = 1.
+
+    def frame(*rows):
+        nonlocal stamp
+        stamp += .1
+        detections = node.assign_ids([dict(row) for row in rows])
+        VisualFollower.select_automatic(node, detections,
+                                       lambda d: (None, (2., 0., 0.) if d else None), stamp)
+        return [det['id'] for det in detections]
+
+    for _ in range(3):
+        first, = frame(a)
+    assert node.target_id == first
+    VisualFollower.cancel_automatic_target(node, NS(data=first))
+    assert node.target_id is None and commands[-1].linear.x == commands[-1].angular.z == 0.
+    for _ in range(node.max_miss + 2):
+        assert frame(a) == [first] and node.target_id is None
+
+    # One missed detection doesn't cause the same track to be eligible again.
+    frame()
+    for _ in range(2):
+        original, other = frame(a, b)
+        assert original == first and node.target_id is None
+    assert frame(a, b) == [first, other] and node.target_id == other
+
+    VisualFollower.cancel_automatic_target(node, NS(data=other))
+    for _ in range(node.max_miss + 1):
+        frame()
+    for _ in range(3):
+        new, = frame(a)
+    assert new != first and node.target_id == new
+
+
 def test_sparse_grape_depth_and_diagnostic_reasons_without_replaying_old_depth():
     import json
     node, packet, commands = fake_node()

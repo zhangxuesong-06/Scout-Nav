@@ -1,4 +1,4 @@
-"""One isolated Gazebo process tree for visual loop closure and grape following."""
+"""One isolated Gazebo process tree for frontier exploration and grape following."""
 from datetime import datetime
 from pathlib import Path
 import shlex
@@ -53,8 +53,9 @@ def start(context):
         return []
 
     actions = [RegisterEventHandler(OnProcessExit(on_exit=stop_chain)),
-               include('scout_sim', 'simulation.launch.py', world='mapping_course',
-                       x='0', y='0', yaw='0', camera='true', rviz='false',
+               include('scout_sim', 'simulation.launch.py', world=arg('world'),
+                       x=arg('x'), y=arg('y'), yaw=arg('yaw'),
+                       camera_pitch_deg=arg('camera_pitch_deg'), camera='true', rviz='false',
                        wheel_tf='false',
                        gui=arg('gui'), headless_rendering=arg('headless_rendering'),
                        software_rendering=arg('software_rendering'), mapping_grapes=arg('grapes')),
@@ -72,6 +73,7 @@ def start(context):
                                 'show_window': flag('show_window'),
                                 'device': ParameterValue(arg('device'), value_type=str),
                                 'auto_target': True, 'auto_confirm_frames': 3, 'auto_release_frames': 3,
+                                'cancel_target_topic': '/scout_sim/cancelled_target',
                                 'auto_vertical_margin_px': 4,
                                 'use_sim_time': True, 'depth_registered': True,
                                 'confidence': float(arg('confidence')), 'imgsz': int(arg('imgsz')),
@@ -94,6 +96,7 @@ def generate_launch_description():
         'profile': str(root / 'config/robot.yaml'),
         'python_executable': str(root / '.venv-yolo-train/bin/python'),
         'model_path': str(root / 'models/grapes/wgisd-grape-cluster-detection-v1.pt'),
+        'world': 'mapping_course', 'x': '0', 'y': '0', 'yaw': '0', 'camera_pitch_deg': '15',
         'gui': 'false', 'software_rendering': 'true', 'headless_rendering': 'false',
         'rviz': 'false', 'show_window': 'false', 'vision': 'true',
         'grapes': 'false', 'device': 'cpu', 'confidence': '0.35', 'imgsz': '640',

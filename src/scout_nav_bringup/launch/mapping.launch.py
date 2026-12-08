@@ -40,7 +40,11 @@ def start(context):
         'Mem/InitWMWithAllNodes': 'true' if localization else 'false',
     }
     if simulation:
-        params.update({'Rtabmap/DetectionRate': '2.0', 'RGBD/LinearUpdate': '0.12',
+        # The simulation already broadcasts stamped mapping_odom -> base_link.
+        # Look it up at the RGB-D stamp instead of synchronizing a fourth DDS stream.
+        params.update({'odom_frame_id': 'mapping_odom', 'wait_for_transform': 0.3,
+                       'qos_image': 1, 'qos_camera_info': 1,
+                       'Rtabmap/DetectionRate': '2.0', 'RGBD/LinearUpdate': '0.12',
                        'RGBD/AngularUpdate': '0.12', 'RGBD/ProximityBySpace': 'false',
                        'Grid/RayTracing': 'true', 'Kp/MaxFeatures': '700',
                        'Mem/DepthCompressionFormat': '.png'})
@@ -51,7 +55,8 @@ def start(context):
                      ('odom', LaunchConfiguration('simulation_odom_topic',
                                                  default=robot['odom_topic']).perform(context)
                       if simulation else robot['odom_topic']), ('map', '/map'),
-                     *([('info', '/scout/rtabmap/info')] if simulation else [])])]
+                     *([('info', '/scout/rtabmap/info'), ('mapGraph', '/scout/rtabmap/mapGraph')]
+                       if simulation else [])])]
 
 
 def generate_launch_description():

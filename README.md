@@ -220,11 +220,12 @@ ros2 topic pub -r 10 /scout_sim/cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0.
 **建图与自动跟随：** 先退出其他仿真。需要 RTAB-Map（克隆步骤已安装；已有工作区缺失时运行 `sudo apt install ros-humble-rtabmap-slam`）。
 
 ```bash
-bash ~/scout/scripts/sim_mapping.bash                      # 无葡萄，开识别并绕圈建图
-bash ~/scout/scripts/sim_mapping.bash gui:=true rviz:=true grapes:=true # 显示 Gazebo 和 RViz，验证自动切换
+bash ~/scout/scripts/sim_mapping.bash world:=mapping_rooms gui:=true rviz:=true
+bash ~/scout/scripts/sim_mapping.bash gui:=true rviz:=true grapes:=true
 ```
 
-沿固定路线建图，闭环后以最高 `0.12 m/s` 在地图已知可通行区游荡；发现葡萄会接管，丢失后先停车再恢复原任务。数据库默认保存到 `~/scout/maps/sim-*.db`。
+小车根据实时栅格探索未知边界。复扫确认没有可继续探索的边界、地图保持稳定后，开始低速游荡；新边界出现会恢复探索。发现葡萄会接管，丢失后先停车再恢复原任务。数据库默认保存到 `~/scout/maps/sim-*.db`。
+`world` 选择场景（默认 `mapping_course`）；`x`、`y`、`yaw` 只设置出生位置和朝向（米、弧度），不指定路线。`camera_pitch_deg:=15` 是建图仿真的默认下俯角。
 常用参数：`vision:=false` 关闭识别；`wander:=false` 闭环后不游荡；`wander_speed:=0.12` 调游荡限速（最大 `0.15 m/s`）；`confidence:=0.35`、`imgsz:=640`、`device:=cpu` 调推理；
 `stop_distance:=1.60 resume_distance:=1.80 linear_gain:=1.0` 调停车/恢复距离（米）和前进增益；`show_window:=true` 显示检测，`gui:=true` 显示 Gazebo。
 Gazebo 和 RViz 默认都不打开。在启动终端按 `Ctrl+C` 结束整套建图仿真；在监听终端按只结束监听。
@@ -234,6 +235,8 @@ Gazebo 和 RViz 默认都不打开。在启动终端按 `Ctrl+C` 结束整套建
 source ~/scout/scripts/sim_env.bash
 ros2 topic echo /scout_sim/mapping_state std_msgs/msg/String --field data
 ```
+
+在另一个已加载 `sim_env.bash` 的终端运行 `ros2 service call /scout_sim/cancel_follow std_srvs/srv/Trigger '{}'` 可取消当前目标。小车先停车约半秒；随后可跟随其他葡萄，否则恢复建图或游荡。原目标的检测 ID 仍有效时不会被再次选中。
 
 更新后请重启旧仿真，并在查询终端重新加载 `sim_env.bash`。如需换仿真域，在所有仿真终端先执行 `export SCOUT_SIM_DOMAIN=194`。
 增删葡萄靶的复测命令见 [SIMULATION.md](SIMULATION.md)。

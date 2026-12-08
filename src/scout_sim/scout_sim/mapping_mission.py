@@ -1,4 +1,5 @@
-"""Close a visual mapping loop, then roam the grid and yield to RGB-D targets."""
+"""Explore the occupancy grid, roam when its boundary stabilizes, and yield to RGB-D targets."""
+from collections import deque
 import json
 import math
 import os
@@ -13,12 +14,11 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.time import Time
-from std_msgs.msg import String
+from std_msgs.msg import Int64, String
+from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformBroadcaster, TransformException, TransformListener
+from .frontier_explore import FrontierExplore
 from .map_roam import FreeMap, Roam, angle
-
-COURSE = ((2.4, 0.), (2.4, 1.8), (0., 1.8), (0., 0.), (.32, 0.))
-MAX_LAPS = 2
 
 
 class SimulationClockRewound(Exception):
@@ -42,46 +42,55 @@ def fresh_vision(now, sim_seconds, received, image_stamp):
 
 
 class Mission:
-    """The route advances only while mapping owns the motion output."""
+    """Give priority to mapping reachable frontiers while no fruit target owns motion."""
     def __init__(self, wander=True, wander_speed=.12):
-        self.start = None
-        self.waypoint = self.laps = 0
-        self.closure = None
-        self.departed = False
+        self.explore = FrontierExplore()
         self.tracking = False
         self.tracked_id = None
         self.resume_at = 0.
+        self.cancelled_target_id = None
+        self.cancel_until = 0.
         self.closed = False
         self.roam = Roam(wander_speed) if wander else None
         self.grid = None
 
-    def record_closure(self, pose, source, match):
-        if (self.closure is None and self.departed and source > 0 and match > 0
-                and self.start and self.waypoint >= 3
-                and math.dist(pose[:2], self.start[:2]) < .7
-                and abs(angle(pose[2] - self.start[2])) < .60):
-            self.closure = (source, match)
+    def cancel_target(self, now):
+        if self.tracked_id is None:
+            return None
+        self.cancelled_target_id = self.tracked_id
+        self.tracking = False
+        self.tracked_id = None
+        self.cancel_until = now + .5
+        return self.cancelled_target_id
 
-    def step(self, now, pose, vision, ready):
+    def step(self, now, pose, vision, ready, slam_frame=None, clock=None):
         if not ready:
+            self.explore.suspend()
             self.tracking = False
             self.tracked_id = None
             if self.roam:
                 self.roam.reset()
             self.resume_at = now + .5
             return 'waiting_for_inputs', 0., 0.
-        if self.start is None:
-            self.start = pose
-        if self.laps and self.closure and not self.closed:
-            self.closed = True
-            return 'loop_closed', 0., 0.
-        if vision and vision['selected_id'] is not None:
+        if now < self.cancel_until:
+            return 'target_cancelled', 0., 0.
+        if self.closed and self.grid is not None:
+            self.explore.refresh(pose, self.grid)
+            if self.explore.pending:
+                # A new opening was observed while roaming. Resume mapping.
+                self.closed = self.explore.closed = False
+                self.explore.suspend()
+                if self.roam:
+                    self.roam.reset()
+                return 'map_reopened', 0., 0.
+        if vision and vision['selected_id'] not in (None, self.cancelled_target_id):
             valid = vision['control_state'] in ('following', 'distance_hold')
             if not self.tracking or self.tracked_id != vision['selected_id']:
                 if not valid:
                     return 'target_lost', 0., 0.
                 self.tracking = True
                 self.tracked_id = vision['selected_id']
+                self.explore.suspend()
                 if self.roam:
                     self.roam.reset()
                 return 'target_acquired', 0., 0.
@@ -91,7 +100,7 @@ class Mission:
                 return 'distance_hold', 0., 0.
             linear, angular = vision['command']
             speed, turn = max(0., min(linear, .14)), clamp(angular, .35)
-            if self.closed and self.roam and (self.grid is None or not self.grid.motion_clear(pose, speed, turn)):
+            if (speed or turn) and (self.grid is None or not self.grid.motion_clear(pose, speed, turn)):
                 return 'follow_blocked_by_map', 0., 0.
             return 'following', speed, turn
         if self.tracking:
@@ -101,25 +110,10 @@ class Mission:
         if now < self.resume_at:
             return ('stopping_before_wander' if self.closed and self.roam else 'stopping_before_mapping'), 0., 0.
         if self.closed:
-            return self.roam.step(now, pose, self.grid) if self.roam else ('loop_closed', 0., 0.)
-        if self.laps >= MAX_LAPS:
-            return 'loop_not_confirmed', 0., 0.
-        sx, sy, start_yaw = self.start
-        x, y, heading = pose
-        self.departed |= math.hypot(x - sx, y - sy) > 1.4
-        dx, dy = COURSE[self.waypoint]
-        cx, sn = math.cos(start_yaw), math.sin(start_yaw)
-        gx, gy = sx + dx * cx - dy * sn, sy + dx * sn + dy * cx
-        distance = math.hypot(gx - x, gy - y)
-        if distance < .14:
-            self.waypoint += 1
-            if self.waypoint == len(COURSE):
-                self.laps += 1
-                self.waypoint = 0
-            return 'waypoint_reached', 0., 0.
-        error = angle(math.atan2(gy - y, gx - x) - heading)
-        linear = 0. if abs(error) > .16 else min(.25, max(.09, distance)) * math.cos(error)
-        return 'mapping', linear, clamp(error * 1.8, .5)
+            return self.roam.step(now, pose, self.grid) if self.roam else ('map_closed', 0., 0.)
+        command = self.explore.step(now, pose, self.grid, slam_frame, clock)
+        self.closed = self.explore.closed
+        return command
 
 
 class MappingMission(Node):
@@ -138,11 +132,12 @@ class MappingMission(Node):
             raise ValueError('wander_speed must be in (0, 0.15] m/s')
         self.mission = Mission(self.get_parameter('wander').value, speed)
         self.last_odom = self.last_slam = self.last_vision = None
+        self.last_reason = None
         self.vision = None
         self.grid_ready = False
         self.last_state = None
         self.last_status = 0.
-        self.pending_closure = None
+        self.visited_odom = deque(maxlen=200)
         self.buffer = Buffer()
         self.listener = TransformListener(self.buffer, self)
         self.odom_pub = self.create_publisher(Odometry, '/scout_sim/mapping_odom', 10)
@@ -156,6 +151,9 @@ class MappingMission(Node):
         if self.vision_enabled:
             self.subscriptions_keepalive.append(self.create_subscription(
                 String, '/scout/follow_targets', self.target, 5))
+            self.cancelled_target_pub = self.create_publisher(
+                Int64, 'cancelled_target', QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+            self.cancel_follow_service = self.create_service(Trigger, 'cancel_follow', self.cancel_follow)
         self.commands = self.create_publisher(Twist, '/scout_sim/cmd_vel', 1)
         self.status = self.create_publisher(String, '/scout_sim/mapping_state', 1)
         self.clock_rewound = False
@@ -171,8 +169,12 @@ class MappingMission(Node):
         if msg.header.frame_id != 'world' or msg.child_frame_id != 'base_link':
             return
         pose = msg.pose.pose
-        if not all(math.isfinite(v) for v in (pose.position.x, pose.position.y, yaw(pose.orientation))):
+        current = (pose.position.x, pose.position.y, yaw(pose.orientation))
+        if not all(map(math.isfinite, current)):
             return
+        if (not self.visited_odom or math.dist(self.visited_odom[-1][:2], current[:2]) >= .10
+                or abs(angle(self.visited_odom[-1][2] - current[2])) >= .40):
+            self.visited_odom.append(current)
         # Explicit ideal odometry for this simulation benchmark. Keep wheel odom
         # available on its original topic for independent comparison.
         msg.header.frame_id = 'mapping_odom'
@@ -187,8 +189,6 @@ class MappingMission(Node):
 
     def slam(self, msg):
         self.last_slam = time.monotonic(), Time.from_msg(msg.header.stamp).nanoseconds
-        if msg.loop_closure_id > 0:
-            self.pending_closure = (msg.ref_id, msg.loop_closure_id, msg.header.stamp)
 
     def map_update(self, msg):
         info = msg.info
@@ -197,22 +197,45 @@ class MappingMission(Node):
                 raise ValueError('Expected map frame')
             p = info.origin.position
             self.mission.grid = FreeMap(msg.data, info.width, info.height, info.resolution,
-                                        (p.x, p.y, yaw(info.origin.orientation)))
+                                        (p.x, p.y, yaw(info.origin.orientation)), traversed=self.in_map(self.visited_odom))
         except ValueError:
             self.mission.grid = None
         self.grid_ready = self.mission.grid is not None
+
+    def in_map(self, poses):
+        try:
+            tf = self.buffer.lookup_transform('map', 'mapping_odom', Time()).transform
+        except TransformException:
+            return []
+        heading = yaw(tf.rotation)
+        c, s = math.cos(heading), math.sin(heading)
+        return [(tf.translation.x + c*x - s*y, tf.translation.y + s*x + c*y, a + heading)
+                for x, y, a in poses]
 
     def target(self, msg):
         try:
             v = json.loads(msg.data)
             linear, angular = v['command']
+            selected = v['selected_id']
             if (not math.isfinite(linear) or not math.isfinite(angular)
-                    or not math.isfinite(v['image_stamp']) or 'selected_id' not in v
+                    or not math.isfinite(v['image_stamp'])
+                    or (selected is not None and (type(selected) is not int or not 0 <= selected < 2**63))
                     or 'control_state' not in v):
                 return
         except (TypeError, ValueError, KeyError):
             return
         self.last_vision, self.vision = time.monotonic(), v
+
+    def cancel_follow(self, _request, response):
+        target_id = self.mission.cancel_target(time.monotonic())
+        if target_id is None:
+            response.message = 'No active follow target.'
+            return response
+        self.commands.publish(Twist())
+        self.cancelled_target_pub.publish(Int64(data=target_id))
+        response.success = True
+        response.message = f'Cancelled follow target ID {target_id}.'
+        return response
 
     def pose(self, stamp=Time()):
         try:
@@ -235,33 +258,36 @@ class MappingMission(Node):
             now, sim * 1e-9, self.last_vision, self.vision['image_stamp'])))
         odom_ok = (self.last_odom is not None and now - self.last_odom[0] < .45
                    and 0 <= sim - self.last_odom[1] < 450_000_000)
-        slam_ok = self.last_slam is not None and now - self.last_slam[0] < 5.
-        ready = bool(sim and pose and vision_ok and odom_ok and slam_ok and self.grid_ready)
-        if self.pending_closure and pose:
-            source, match, stamp = self.pending_closure
-            match_pose = self.pose(Time.from_msg(stamp))
-            if match_pose is not None:
-                self.mission.record_closure(match_pose, source, match)
-                self.pending_closure = None
-            elif sim - Time.from_msg(stamp).nanoseconds > 2_000_000_000:
-                self.pending_closure = None
-        state, linear, angular = self.mission.step(now, pose, self.vision, ready)
+        slam_ok = (self.last_slam is not None and now - self.last_slam[0] < 5.
+                   and -.1 <= (sim - self.last_slam[1]) * 1e-9 < 3.)
+        ready = bool(sim and pose and odom_ok and slam_ok and self.grid_ready)
+        state, linear, angular = self.mission.step(now, pose, self.vision if vision_ok else None,
+                                                   ready, self.last_slam[1] * 1e-9 if slam_ok else None, sim * 1e-9)
         cmd = Twist()
         cmd.linear.x, cmd.angular.z = linear, angular
         self.commands.publish(cmd)
         changed = state != self.last_state
-        if changed and state != 'mapping':
-            self.get_logger().info(f'{state}: lap={self.mission.laps} waypoint={self.mission.waypoint} '
-                                   f'closure={self.mission.closure}')
+        reason = self.mission.roam.reason if self.mission.roam else None
+        diagnostic = (reason, self.mission.explore.reason)
+        if changed or diagnostic != self.last_reason:
+            self.get_logger().info(f'{state}: frontiers={self.mission.explore.pending}'
+                                   f' explore_reason={self.mission.explore.reason} wander_reason={reason}')
+        self.last_reason = diagnostic
         self.last_state = state
         if changed or now - self.last_status > .4:
             self.status.publish(String(data=json.dumps(dict(
-                state=state, pose=pose, completed_laps=self.mission.laps,
-                waypoint=self.mission.waypoint, closure=self.mission.closure,
+                state=state, pose=pose,
+                frontier_count=self.mission.explore.pending,
+                frontier_goal=self.mission.explore.viewpoint,
+                scan_goal=self.mission.explore.scan_tracker.goal,
+                explore_reason=self.mission.explore.reason,
+                known_free_area_m2=round(self.mission.explore.known_area, 2),
                 phase='closed_map' if self.mission.closed else 'mapping',
                 wander_goal=self.mission.roam.goal if self.mission.roam else None,
+                wander_reason=self.mission.roam.reason if self.mission.roam else None,
                 detected_ids=[det['id'] for det in self.vision.get('targets', [])] if vision_ok and self.vision else [],
-                selected_id=self.vision['selected_id'] if vision_ok and self.vision else None,
+                selected_id=self.mission.tracked_id if vision_ok else None,
+                cancelled_target_id=self.mission.cancelled_target_id,
                 command=[linear, angular], vision_ready=bool(vision_ok), odom_ready=bool(odom_ok),
                 slam_ready=bool(slam_ok), map_ready=self.grid_ready))))
             self.last_status = now

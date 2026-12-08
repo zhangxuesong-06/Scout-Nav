@@ -10,3 +10,4 @@ for key, entry in json.load(open(sys.argv[1]))['worlds'].items():
             print('    ' + note)
 PY
 printf 'mapping_course\n    RGB-D loop-closure and grape handoff test course\n'
+printf 'mapping_rooms\n    RGB-D loop closure with an offset doorway and a blocked straight route\n'

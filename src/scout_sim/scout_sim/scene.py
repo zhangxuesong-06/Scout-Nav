@@ -12,8 +12,8 @@ def catalog(share):
     return json.loads((Path(share) / 'ASSET_MANIFEST.json').read_text())['worlds']
 
 
-def mapping_course(share, with_grapes):
-    """Small rectangular route with repeatable RGB-D features on all sides."""
+def mapping_course(share, with_grapes, partitioned=False):
+    """Enclosed rooms with repeatable RGB-D features on all sides."""
     scene = ET.parse(share / 'worlds/weston_robot_empty.sdf').getroot()
     world = scene.find('world')
     ambient = ET.SubElement(world, 'scene')
@@ -56,6 +56,12 @@ def mapping_course(share, with_grapes):
         wall.remove(wall.find('visual'))
         photo(wall, f'wall_{index}.png', -math.pi/2, .055, '5.7 1.4')
     box('island', (1.2, .9, .22, 0), (.55, .36, .44))
+    if partitioned:
+        # Block the old fixed outbound segment and leave an offset doorway.
+        for side, y, length in (('south', -.42, 2.06), ('north', 2.98, .54)):
+            wall = box(f'{side}_partition', (1.65, y, .7, math.pi/2), (length, .12, 1.4))
+            photo(wall, f'wall_{0 if side == "south" else 2}.png', -math.pi/2,
+                  .065, f'{length} 1.4')
     if with_grapes:
         fixture = box('grape_fixture', (2.42, 2.95, .68, 0), (.37, .055, .61))
         fixture.remove(fixture.find('visual'))
@@ -68,8 +74,11 @@ def prepare_scene(share, destination, world='clearpath_playpen', camera_pitch_de
                   mapping_grapes=False):
     share, destination = Path(share), Path(destination)
     worlds = catalog(share)
-    if world != 'mapping_course' and world not in worlds:
+    built_in = world in ('mapping_course', 'mapping_rooms')
+    if not built_in and world not in worlds:
         raise ValueError(f'Unknown world {world!r}. Available: {", ".join(worlds)}')
+    if mapping_grapes and not built_in:
+        raise ValueError('grapes:=true requires mapping_course or mapping_rooms')
     values = [float(v) for v in (camera_pitch_deg, x, y, yaw)]
     if not all(math.isfinite(v) for v in values) or abs(values[0]) > 80:
         raise ValueError('Spawn pose must be finite and camera pitch within ±80 degrees')
@@ -85,7 +94,7 @@ def prepare_scene(share, destination, world='clearpath_playpen', camera_pitch_de
     if model is None or len(model.findall('joint')) != 4:
         raise ValueError('URDF conversion must retain exactly four driven wheel joints')
     ET.SubElement(model, 'pose').text = f'{values[1]} {values[2]} 0.08 0 0 {values[3]}'
-    scene = (mapping_course(share, mapping_grapes) if world == 'mapping_course'
+    scene = (mapping_course(share, mapping_grapes, world == 'mapping_rooms') if built_in
              else ET.parse(share / 'worlds' / worlds[world]['file']).getroot())
     target = scene.find('world')
     if static_environment:

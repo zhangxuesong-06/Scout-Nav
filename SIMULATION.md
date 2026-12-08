@@ -99,15 +99,17 @@ ros2 topic pub --once /scout_sim/cmd_vel geometry_msgs/msg/Twist '{}'
 数据话题名称与导航侧约定一致，但导航节点接入时仍需设置 `use_sim_time:=true`，
 使用独立的仿真外参/轮廓配置，并把最终速度接到上述仿真入口。
 
-## RGB-D 闭环与葡萄跟随切换
+## RGB-D 建图与葡萄跟随切换
 
 退出同一仿真域中的旧任务后，启动 `bash ~/scout/scripts/sim_mapping.bash gui:=true rviz:=true grapes:=true`。
 `gui` 和 `rviz` 分别打开 Gazebo 和 RViz 窗口，默认都关闭。在启动终端按 `Ctrl+C` 结束整套建图仿真；在监听终端按只结束监听。
 去掉 `grapes:=true` 可测无目标巡航，追加 `vision:=false` 可关闭识别，`wander:=false` 可关闭闭环后的游荡。
 如果 RTAB-Map 是本地解包安装而非系统安装，可在启动前将 `SCOUT_RTABMAP_PREFIX` 设为其 Humble 安装前缀。
 
-任务先沿 `mapping_course` 固定路线巡航。跑完路线且收到起点附近的视觉闭环时报告 `loop_closed`，然后在 `/map` 已知空闲区自主选短途目标。未知区域和障碍留出车体间距，没有可行路段时报告 `wander_blocked` 并停车。两圈无闭环报告 `loop_not_confirmed`。
-连续三帧识别到同一目标且有有效深度后停车交接，随后跟随；出现其他葡萄时保持当前锁定。目标丢失的第一帧就停车，连续三帧无效则释放。剩余目标同样需要连续三帧确认；无目标则回到建图航点或游荡。跟随期间 RTAB-Map 不暂停。
+可加 `world:=mapping_rooms` 测试有隔墙和偏置门洞的双房间；`x`、`y`、`yaw` 可更改出生位姿。`camera_pitch_deg` 在建图仿真中默认 15°，让前置深度相机看得到更多地面。
+
+小车在实时占据栅格中寻找与已知空地相邻的未知边界，选择能从已知安全区域到达的观察点。有效边界还存在时不会进入游荡，即使暂时找不到路；在没有有效边界时，原地复扫，等待 SLAM 处理复扫后的新帧，并确认空地面积至少稳定 4 秒，才报 `map_closed`。若复扫位置离墙太近，小车先沿已知空地移到有旋转余量的位置（`relocating_scan`），再从头复扫。游荡时发现新边界会报 `map_reopened` 并恢复探索。`frontier_count`、`known_free_area_m2` 和 `explore_reason` 可用于排查。这是地图扩张的判据；RTAB-Map 的视觉闭环只用于校正地图。
+连续三帧识别到同一目标且有有效深度后停车交接，随后跟随；出现其他葡萄时保持当前锁定。目标丢失的第一帧就停车，连续三帧无效则释放。剩余目标同样需要连续三帧确认；无目标则继续探索边界或恢复游荡。跟随期间 RTAB-Map 不暂停。
 
 ```bash
 source ~/scout/scripts/sim_env.bash
@@ -123,14 +125,20 @@ bash ~/scout/scripts/sim_grape.bash remove grape_second
 ```
 
 观察 `detected_ids`（检测框 ID）和 `selected_id`（当前锁定），以及 `target_lost`、`stopping_before_wander`、`wandering` 的状态变化。
+也可在跟随时手动取消当前锁定（监听 `mapping_state` 的 `target_cancelled` 和 `cancelled_target_id`）：
+
+```bash
+source ~/scout/scripts/sim_env.bash
+ros2 service call /scout_sim/cancel_follow std_srvs/srv/Trigger '{}'
+```
+
+取消后停车约半秒；被取消的 ID 继续出现在检测列表，但不会被选中。若目标离开较久、后来以新 ID 返回，它可以再次成为候选。其他葡萄仍按正常规则确认；没目标则继续建图或游荡。
 更新 DDS 配置后先退出旧仿真，重新启动，并在查询终端重新 `source ~/scout/scripts/sim_env.bash`。域 42 的自动参与者索引现为 0–63；需要另一套隔离仿真时，在各终端统一 `export SCOUT_SIM_DOMAIN=194` 后再加载环境。
 同一 ROS 域只允许一套仿真。启动若提示 `/clock` 已有发布者，用 `ros2 topic info /clock --verbose` 查看，并退出旧仿真；直接重置 Gazebo 时间也会结束建图任务，请重启建图脚本。
 
-占据地图发布到 `/map`，闭环事件发布到 `/scout/rtabmap/info`；退出任务后 RTAB-Map 保存数据库。
-带葡萄验收中，车在约 1.60 m 处停车；移除靶后恢复第 2 个航点，一圈结束确认闭环（RTAB-Map 节点 171 → 5）。
-该次日志与地图快照保存在本机的 `log/simulation/acceptance_grape_final/`。
-闭环后游荡的验收记录在 `log/simulation/wander_continuous/events.jsonl`：小车先后向三个不同的地图目标行驶。
-`log/simulation/wander_trial1/events.jsonl` 记录了闭环后增删两串葡萄的验收：保持原 ID，移除锁定目标时先停车，再锁定仍在视野内的另一串，两串移除后继续游荡。
+占据地图发布到 `/map`，闭环事件发布到 `/scout/rtabmap/info`，优化后的位姿图发布到 `/scout/rtabmap/mapGraph`；退出任务后 RTAB-Map 保存数据库。
+游荡优先选离墙更远的目标，发出运动指令后约 6 秒无进展就停车、跳过失败目标并重规划。进入规划余量时，按仿真车体的扫掠范围检查是否能低速直退、前移或转向脱离；没有安全路线就保持停车。查看 `wander_reason` 判断是重规划、靠墙恢复还是没有安全出口。视觉超时会退出跟随，SLAM 和里程计仍有效时可恢复导航。
+双房间验收目标是闭环与游荡，不要求穿门或扫完整屋。
 四轮仿真的轮式里程计会高估转角，此任务使用 `/scout_sim/mapping_odom` 的 Gazebo 理想里程计，
 闭环约束仍来自仿真 RGB-D 图像；`/scout/odom` 可用于对比。葡萄靶使用实物模型照片纹理，由仓库里的 detection-v1 权重识别。
 游荡使用占据地图做短途规划及停车检查。Nav2、动态避障、其他果园场景及实机建图仍待验收。

@@ -14,10 +14,10 @@ from geometry_msgs.msg import Twist
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.parameter import Parameter
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import String
+from std_msgs.msg import Int64, String
 from tf2_ros import Buffer, TransformListener
 
 from .depth_control import DistanceController, measure_target_depth
@@ -38,6 +38,7 @@ class VisualFollower(Node):
             image_timeout=0.6, sync_slop=0.08, min_depth=DEFAULT_MIN_DEPTH, max_depth=DEFAULT_MAX_DEPTH,
             show_window=False, target_id=-1,
             auto_target=False, auto_confirm_frames=3, auto_release_frames=3, auto_vertical_margin_px=0,
+            cancel_target_topic='',
             confidence=0.2, imgsz=640, min_box_area=2000.0, device='',
             depth_min_valid_pixels=20, depth_min_valid_ratio=0.3,
         )
@@ -101,6 +102,10 @@ class VisualFollower(Node):
         self.pub = self.create_publisher(Twist, p('cmd_vel_topic'), 1)
         self.preview_pub = self.create_publisher(Image, '/scout/follow_preview', qos_profile_sensor_data)
         self.targets_pub = self.create_publisher(String, '/scout/follow_targets', 1)
+        if self.auto_target and p('cancel_target_topic'):
+            self.cancel_target_sub = self.create_subscription(
+                Int64, p('cancel_target_topic'), self.cancel_automatic_target,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.info_sub = self.create_subscription(CameraInfo, p('camera_info_topic'),
                                                  self.receive_info, qos_profile_sensor_data)
         self.rgb_sub = message_filters.Subscriber(self, Image, p('color_topic'),
@@ -228,6 +233,18 @@ class VisualFollower(Node):
         t, q = tf.translation, tf.rotation
         return transform_point(optical_point, [t.x, t.y, t.z], [q.x, q.y, q.z, q.w])
 
+    def cancel_automatic_target(self, msg):
+        target = self.targets.get(msg.data)
+        if target is not None:
+            # Ignore this track until assign_ids retires it; leave detections visible.
+            target['cancelled'] = True
+        if self.target_id == msg.data:
+            self.target_id = None
+            self.auto_misses = 0
+            self.stop()
+        if self.auto_candidate == msg.data:
+            self.auto_candidate, self.auto_hits = None, 0
+
     def select_automatic(self, detections, measure, stamp):
         """Lock one ID only after consecutive fresh depth-valid frames."""
         if stamp <= self.auto_stamp or stamp - self.auto_stamp > self.timeout:
@@ -251,6 +268,8 @@ class VisualFollower(Node):
         # Prefer continuing the candidate's streak over switching to a louder box.
         for det in sorted(detections, key=lambda d: (d['id'] != self.auto_candidate,
                                                      -d['confidence'], d['id'])):
+            if self.targets[det['id']].get('cancelled'):
+                continue
             result, point = measure(det)
             if point is None or point[0] <= 0:
                 continue

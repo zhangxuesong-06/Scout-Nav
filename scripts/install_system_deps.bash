@@ -4,7 +4,7 @@ set -eo pipefail
 sudo apt-get update
 sudo apt-get install -y \
   build-essential cmake git libasio-dev can-utils \
-  python3-colcon-common-extensions python3-numpy python3-opencv python3-yaml \
+  python3-colcon-common-extensions python3-numpy python3-scipy python3-opencv python3-yaml \
   python3-pytest python3-venv \
   ros-humble-rtabmap-ros ros-humble-navigation2 ros-humble-nav2-bringup \
   ros-humble-cv-bridge ros-humble-message-filters ros-humble-tf2-ros \
